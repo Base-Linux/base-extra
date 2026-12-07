@@ -1,0 +1,82 @@
+name: BreakC Package Compiler
+
+on:
+  push:
+    paths: ['packages.txt']
+  workflow_dispatch:
+  schedule:
+    - cron: '0 */12 * * *'
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    container:
+      image: archlinux:base-devel
+      options: --privileged
+
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [v2, v3, v4]
+
+    steps:
+      - name: Repoyu Cek
+        uses: actions/checkout@v4
+
+      - name: Sistemi Guncelle ve Araclari Kur
+        run: |
+          pacman-key --init
+          pacman-key --populate archlinux
+          pacman -Syu --noconfirm git devtools sudo base-devel github-cli
+
+      - name: Paketleri Derle (BreakC)
+        run: |
+          printf '\nCFLAGS="-march=x86-64-${{ matrix.arch }} -O3 -pipe -fno-plt -fexceptions -Wp,-D_FORTIFY_SOURCE=3 -Wformat -Werror=format-security -fstack-clash-protection -fcf-protection"\nCXXFLAGS="$CFLAGS -Wp,-D_GLIBCXX_ASSERTIONS"\nLDFLAGS="-Wl,-O1 -Wl,--sort-common -Wl,--as-needed -Wl,-z,relro -Wl,-z,now -Wl,-z,x86-64-${{ matrix.arch }}"\nRUSTFLAGS="-C opt-level=3 -C target-cpu=x86-64-${{ matrix.arch }}"\nOPTIONS=(strip docs !libtool !staticlibs emptydirs zipman purge !debug lto)\nPACKAGER="breakc (BreakCompiler) <comp@base-os.vercel.app>"\n' >> /etc/makepkg.conf
+
+          useradd -m builder
+          echo "builder ALL=(ALL) NOPASSWD: ALL" >> /etc/sudoers
+          mkdir -p /out
+          chmod 777 /out
+
+          while IFS= read -r pkg || [ -n "$pkg" ]; do
+            pkg=$(echo "$pkg" | tr -d '\r' | xargs)
+            [[ -z "$pkg" || "$pkg" == \#* ]] && continue
+
+            echo "=== Derleniyor: $pkg (${{ matrix.arch }}) ==="
+            mkdir -p /build && cd /build
+            rm -rf "$pkg"
+            pkgctl repo clone --protocol=https "$pkg"
+            cd "$pkg"
+
+            sed -i "s/pkgdesc=\"\(.*\)\"/pkgdesc=\"\1 [x86-64-${{ matrix.arch }}]\"/" PKGBUILD
+            chown -R builder:builder .
+            if su builder -c "makepkg -s --noconfirm --nocheck --skippgpcheck"; then
+              cp *.pkg.tar.zst /out/
+            else
+              echo "UYARI: $pkg derlenemedi, sonraki pakete geciliyor..."
+            fi
+          done < "$GITHUB_WORKSPACE/packages.txt"
+
+      - name: Merkezi Depoya Yukle ve DB Guncelle
+        env:
+          GH_TOKEN: ${{ secrets.BREAKC_TOKEN }}
+          TARGET_REPO: ${{ vars.TARGET_REPO }}
+        run: |
+          TAG="${{ matrix.arch }}"
+
+          gh release view "$TAG" --repo "$TARGET_REPO" >/dev/null 2>&1 || \
+            gh release create "$TAG" --repo "$TARGET_REPO" --title "Base OS $TAG" --notes "Compiled by breakc (BreakCompiler)"
+
+          mkdir -p /db && cd /db
+          gh release download "$TAG" --repo "$TARGET_REPO" --pattern "*.pkg.tar.zst" || true
+
+          if ls /out/*.pkg.tar.zst 1> /dev/null 2>&1; then
+            cp /out/*.pkg.tar.zst /db/
+            repo-add "base-${TAG}.db.tar.gz" *.pkg.tar.zst
+
+            rm -f "base-${TAG}.db" "base-${TAG}.files"
+            cp "base-${TAG}.db.tar.gz" "base-${TAG}.db"
+            cp "base-${TAG}.files.tar.gz" "base-${TAG}.files"
+
+            gh release upload "$TAG" /out/*.pkg.tar.zst "base-${TAG}.db"* "base-${TAG}.files"* --repo "$TARGET_REPO" --clobber
+          fi
